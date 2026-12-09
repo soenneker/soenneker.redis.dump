@@ -46,7 +46,7 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Redis.Client" Version="11.0.2421" />
+        <PackageReference Include="Soenneker.Redis.Client" Version="11.0.2423" />
         <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2831" />
         <PackageReference Include="Soenneker.Extensions.Arrays.Bytes" Version="11.0.84" />
     </ItemGroup>
