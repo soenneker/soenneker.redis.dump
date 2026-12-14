@@ -83,6 +83,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
 
             var keyValues = new Dictionary<string, RedisDiskCloneEntry>(StringComparer.Ordinal);
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+            var pendingEntries = new List<RedisDiskClonePendingEntry>();
 
             foreach (IServer server in servers)
             {
@@ -100,7 +101,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
                     {
                         if (scanningCursor is not null && currentCursor != scanningCursor.Cursor)
                         {
-                            await CloneKeyPage(db, pageKeys, keyValues, seenKeys, server.EndPoint, pageNumber, cancellationToken).NoSync();
+                            await CloneKeyPage(db, pageKeys, keyValues, seenKeys, pendingEntries, server.EndPoint, pageNumber, cancellationToken).NoSync();
                             pageKeys.Clear();
 
                             currentCursor = scanningCursor.Cursor;
@@ -112,7 +113,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
                         }
                         else if (scanningCursor is null && scannedKeys % _keyScanPageSize == 0)
                         {
-                            await CloneKeyPage(db, pageKeys, keyValues, seenKeys, server.EndPoint, pageNumber, cancellationToken).NoSync();
+                            await CloneKeyPage(db, pageKeys, keyValues, seenKeys, pendingEntries, server.EndPoint, pageNumber, cancellationToken).NoSync();
                             pageKeys.Clear();
 
                             pageNumber++;
@@ -136,7 +137,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
                     }
                 }
 
-                await CloneKeyPage(db, pageKeys, keyValues, seenKeys, server.EndPoint, pageNumber, cancellationToken).NoSync();
+                await CloneKeyPage(db, pageKeys, keyValues, seenKeys, pendingEntries, server.EndPoint, pageNumber, cancellationToken).NoSync();
             }
 
             if (keyValues.Count == 0)
@@ -166,13 +167,14 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
         }
     }
 
-    private async ValueTask<int> CloneKeyPage(IDatabase db, IReadOnlyList<RedisKey> redisKeys, Dictionary<string, RedisDiskCloneEntry> keyValues,
-        HashSet<string> seenKeys, EndPoint endpoint, int pageNumber, CancellationToken cancellationToken)
+    private async ValueTask<int> CloneKeyPage(IDatabase db, List<RedisKey> redisKeys, Dictionary<string, RedisDiskCloneEntry> keyValues,
+        HashSet<string> seenKeys, List<RedisDiskClonePendingEntry> pendingEntries, EndPoint endpoint, int pageNumber, CancellationToken cancellationToken)
     {
         if (redisKeys.Count == 0)
             return 0;
 
-        var pendingEntries = new List<RedisDiskClonePendingEntry>(redisKeys.Count);
+        pendingEntries.Clear();
+        pendingEntries.EnsureCapacity(redisKeys.Count);
 
         foreach (RedisKey redisKey in redisKeys)
         {
@@ -292,7 +294,8 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
             var failureCount = 0;
             var batchNumber = 0;
             int totalBatches = (clone.KeyValues.Count + _diskImportBatchSize - 1) / _diskImportBatchSize;
-            var batch = new List<KeyValuePair<string, RedisDiskCloneEntry>>(_diskImportBatchSize);
+            var batch = new List<KeyValuePair<string, RedisDiskCloneEntry>>(Math.Min(_diskImportBatchSize, clone.KeyValues.Count));
+            var pendingEntries = new List<RedisDiskImportPendingEntry>(batch.Capacity);
 
             foreach (KeyValuePair<string, RedisDiskCloneEntry> keyValue in clone.KeyValues)
             {
@@ -304,7 +307,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
                     continue;
 
                 batchNumber++;
-                (int imported, int failed) = await ImportKeyBatch(db, batch, batchNumber, totalBatches, cancellationToken).NoSync();
+                (int imported, int failed) = await ImportKeyBatch(db, batch, pendingEntries, batchNumber, totalBatches, cancellationToken).NoSync();
                 count += imported;
                 failureCount += failed;
                 batch.Clear();
@@ -313,7 +316,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
             if (batch.Count > 0)
             {
                 batchNumber++;
-                (int imported, int failed) = await ImportKeyBatch(db, batch, batchNumber, totalBatches, cancellationToken).NoSync();
+                (int imported, int failed) = await ImportKeyBatch(db, batch, pendingEntries, batchNumber, totalBatches, cancellationToken).NoSync();
                 count += imported;
                 failureCount += failed;
             }
@@ -334,12 +337,13 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
     }
 
     private async ValueTask<(int importedCount, int failureCount)> ImportKeyBatch(IDatabase db,
-        IReadOnlyList<KeyValuePair<string, RedisDiskCloneEntry>> keyValues, int batchNumber, int totalBatches, CancellationToken cancellationToken)
+        List<KeyValuePair<string, RedisDiskCloneEntry>> keyValues, List<RedisDiskImportPendingEntry> pendingEntries,
+        int batchNumber, int totalBatches, CancellationToken cancellationToken)
     {
         if (keyValues.Count == 0)
             return (0, 0);
 
-        var pendingEntries = new List<RedisDiskImportPendingEntry>(keyValues.Count);
+        pendingEntries.Clear();
         var failureCount = 0;
 
         foreach (KeyValuePair<string, RedisDiskCloneEntry> keyValue in keyValues)
@@ -381,8 +385,12 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
         _logger.LogInformation(">> REDIS: Starting disk import batch {batchNumber}/{totalBatches}. Keys queued: {queuedCount}", batchNumber,
             totalBatches, pendingEntries.Count);
 
-        foreach (RedisDiskImportPendingEntry pendingEntry in pendingEntries)
-            pendingEntry.RestoreTask = RestoreReplacing(db, pendingEntry);
+        for (int i = 0; i < pendingEntries.Count; i++)
+        {
+            RedisDiskImportPendingEntry entry = pendingEntries[i];
+            entry.RestoreTask = RestoreReplacing(db, entry);
+            pendingEntries[i] = entry;
+        }
 
         var importedCount = 0;
         var restoreFailureCount = 0;
@@ -425,10 +433,18 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
         return (importedCount, failureCount);
     }
 
-    private static async Task RestoreReplacing(IDatabase db, RedisDiskImportPendingEntry entry)
+    private static Task RestoreReplacing(IDatabase db, RedisDiskImportPendingEntry entry)
     {
         long ttlMilliseconds = entry.TimeToLive is { } ttl ? Math.Max(1, (long)Math.Ceiling(ttl.TotalMilliseconds)) : 0;
-        _ = await db.ExecuteAsync("RESTORE", entry.RedisKey, ttlMilliseconds, entry.Value, "REPLACE").NoSync();
+        try
+        {
+            return db.ExecuteAsync("RESTORE", entry.RedisKey, ttlMilliseconds, entry.Value, "REPLACE");
+        }
+        catch (Exception ex)
+        {
+            // Report synchronous failures alongside asynchronous failures for the same batch.
+            return Task.FromException(ex);
+        }
     }
 
     private List<IServer> GetWritableServers(ConnectionMultiplexer connection)

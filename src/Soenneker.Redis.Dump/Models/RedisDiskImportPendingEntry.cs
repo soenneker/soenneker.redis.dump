@@ -3,7 +3,7 @@ using System.Threading.Tasks;
 
 namespace Soenneker.Redis.Dump.Models;
 
-internal sealed class RedisDiskImportPendingEntry
+internal struct RedisDiskImportPendingEntry
 {
     public RedisDiskImportPendingEntry(string redisKey, byte[] value, TimeSpan? timeToLive)
     {
