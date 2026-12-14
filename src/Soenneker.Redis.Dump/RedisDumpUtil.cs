@@ -453,7 +453,8 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
             }
             catch (Exception e)
             {
-                _logger.LogDebug(e, ">> REDIS: Unable to inspect Redis endpoint: {endpoint}", endpoint);
+                if (_logger.IsEnabled(LogLevel.Debug))
+                    _logger.LogDebug(e, ">> REDIS: Unable to inspect Redis endpoint: {endpoint}", endpoint);
             }
         }
 
