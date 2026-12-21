@@ -54,6 +54,9 @@ public sealed class RedisDumpUtilTests : HostedUnitTest
 
             string json = await _fileUtil.Read(filePath, cancellationToken: cancellationToken);
             json.Should().Contain(redisKey);
+            byte[]? dump = await db.KeyDumpAsync(redisKey);
+            string encoded = JsonNode.Parse(json)!["KeyValues"]![redisKey]!["Value"]!.GetValue<string>();
+            encoded.Should().Be(Convert.ToBase64String(dump!));
         }
         finally
         {

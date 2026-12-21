@@ -3,9 +3,9 @@ using System.Collections.Generic;
 
 namespace Soenneker.Redis.Dump.Models;
 
-internal sealed class RedisDiskClone
+internal sealed class RedisDiskClone<T>
 {
     public int Version { get; set; }
 
-    public Dictionary<string, RedisDiskCloneEntry> KeyValues { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, RedisDiskCloneEntry<T>> KeyValues { get; set; } = new(StringComparer.Ordinal);
 }

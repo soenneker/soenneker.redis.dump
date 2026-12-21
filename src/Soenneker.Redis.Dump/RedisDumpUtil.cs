@@ -1,6 +1,5 @@
 using Microsoft.Extensions.Logging;
 using Soenneker.Enums.JsonOptions;
-using Soenneker.Extensions.Arrays.Bytes;
 using Soenneker.Extensions.String;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
@@ -81,7 +80,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
             _logger.LogInformation(">> REDIS: Scanning Redis database {database} across {serverCount} endpoint(s) for disk clone", db.Database,
                 servers.Count);
 
-            var keyValues = new Dictionary<string, RedisDiskCloneEntry>(StringComparer.Ordinal);
+            var keyValues = new Dictionary<string, RedisDiskCloneEntry<byte[]>>(StringComparer.Ordinal);
             // Reserve each key in the output dictionary on first sight, including keys
             // that expire during the scan. Remove those reservations before writing.
             var skippedKeys = new List<string>();
@@ -149,7 +148,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
             if (keyValues.Count == 0)
                 _logger.LogWarning(">> REDIS: Disk clone found no keys to write to {filePath}", filePath);
 
-            var clone = new RedisDiskClone
+            var clone = new RedisDiskClone<byte[]>
             {
                 Version = _diskCloneVersion,
                 KeyValues = keyValues
@@ -173,7 +172,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
         }
     }
 
-    private async ValueTask<int> CloneKeyPage(IDatabase db, List<RedisKey> redisKeys, Dictionary<string, RedisDiskCloneEntry> keyValues,
+    private async ValueTask<int> CloneKeyPage(IDatabase db, List<RedisKey> redisKeys, Dictionary<string, RedisDiskCloneEntry<byte[]>> keyValues,
         List<string> skippedKeys, List<RedisDiskClonePendingEntry> pendingEntries, EndPoint endpoint, int pageNumber, CancellationToken cancellationToken)
     {
         if (redisKeys.Count == 0)
@@ -181,6 +180,8 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
 
         pendingEntries.Clear();
         pendingEntries.EnsureCapacity(redisKeys.Count);
+        if (keyValues.Count == 0)
+            keyValues.EnsureCapacity(redisKeys.Count);
 
         foreach (RedisKey redisKey in redisKeys)
         {
@@ -230,9 +231,9 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
                     continue;
                 }
 
-                keyValues[pendingEntry.RedisKey] = new RedisDiskCloneEntry
+                keyValues[pendingEntry.RedisKey] = new RedisDiskCloneEntry<byte[]>
                 {
-                    Value = value.ToBase64String(),
+                    Value = value,
                     TimeToLiveMilliseconds = ttlMilliseconds
                 };
 
@@ -282,7 +283,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
             _logger.LogInformation(">> REDIS: Starting disk import from {filePath}. File size: {bytes} bytes", filePath, fileInfo.Length);
 
             await using var cloneStream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 8192, useAsync: true);
-            RedisDiskClone? clone = await JsonUtil.Deserialize(cloneStream, LibraryJsonContext.Get<RedisDiskClone>(), _logger, cancellationToken).NoSync();
+            RedisDiskClone<string>? clone = await JsonUtil.Deserialize(cloneStream, LibraryJsonContext.Get<RedisDiskClone<string>>(), _logger, cancellationToken).NoSync();
 
             if (clone is null)
             {
@@ -306,10 +307,10 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
             var failureCount = 0;
             var batchNumber = 0;
             int totalBatches = (clone.KeyValues.Count + _diskImportBatchSize - 1) / _diskImportBatchSize;
-            var batch = new List<KeyValuePair<string, RedisDiskCloneEntry>>(Math.Min(_diskImportBatchSize, clone.KeyValues.Count));
+            var batch = new List<KeyValuePair<string, RedisDiskCloneEntry<string>>>(Math.Min(_diskImportBatchSize, clone.KeyValues.Count));
             var pendingEntries = new List<RedisDiskImportPendingEntry>(batch.Capacity);
 
-            foreach (KeyValuePair<string, RedisDiskCloneEntry> keyValue in clone.KeyValues)
+            foreach (KeyValuePair<string, RedisDiskCloneEntry<string>> keyValue in clone.KeyValues)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -349,7 +350,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
     }
 
     private async ValueTask<(int importedCount, int failureCount)> ImportKeyBatch(IDatabase db,
-        List<KeyValuePair<string, RedisDiskCloneEntry>> keyValues, List<RedisDiskImportPendingEntry> pendingEntries,
+        List<KeyValuePair<string, RedisDiskCloneEntry<string>>> keyValues, List<RedisDiskImportPendingEntry> pendingEntries,
         int batchNumber, int totalBatches, CancellationToken cancellationToken)
     {
         if (keyValues.Count == 0)
@@ -358,7 +359,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
         pendingEntries.Clear();
         var failureCount = 0;
 
-        foreach (KeyValuePair<string, RedisDiskCloneEntry> keyValue in keyValues)
+        foreach (KeyValuePair<string, RedisDiskCloneEntry<string>> keyValue in keyValues)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -508,7 +509,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
         return servers;
     }
 
-    private static async ValueTask WriteClone(RedisDiskClone clone, string path, CancellationToken cancellationToken)
+    private static async ValueTask WriteClone(RedisDiskClone<byte[]> clone, string path, CancellationToken cancellationToken)
     {
         string fullPath = Path.GetFullPath(path);
         string temporaryPath = Path.Combine(Path.GetDirectoryName(fullPath)!, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
@@ -516,7 +517,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
         {
             await using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 8192, useAsync: true))
             {
-                await JsonUtil.SerializeToStream(stream, clone, LibraryJsonContext.Get<RedisDiskClone>(), cancellationToken).NoSync();
+                await JsonUtil.SerializeToStream(stream, clone, LibraryJsonContext.Get<RedisDiskClone<byte[]>>(), cancellationToken).NoSync();
                 await stream.FlushAsync(cancellationToken).NoSync();
             }
             System.IO.File.Move(temporaryPath, fullPath, overwrite: true);
