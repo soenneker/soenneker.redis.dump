@@ -82,13 +82,16 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
                 servers.Count);
 
             var keyValues = new Dictionary<string, RedisDiskCloneEntry>(StringComparer.Ordinal);
-            var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+            // Reserve each key in the output dictionary on first sight, including keys
+            // that expire during the scan. Remove those reservations before writing.
+            var skippedKeys = new List<string>();
+            var pageKeys = new List<RedisKey>(_keyScanPageSize);
             var pendingEntries = new List<RedisDiskClonePendingEntry>();
 
             foreach (IServer server in servers)
             {
                 IAsyncEnumerable<RedisKey> keys = server.KeysAsync(database: db.Database, pageSize: _keyScanPageSize);
-                var pageKeys = new List<RedisKey>(_keyScanPageSize);
+                pageKeys.Clear();
                 var pageNumber = 0;
                 var scannedKeys = 0;
                 long? currentCursor = null;
@@ -101,7 +104,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
                     {
                         if (scanningCursor is not null && currentCursor != scanningCursor.Cursor)
                         {
-                            await CloneKeyPage(db, pageKeys, keyValues, seenKeys, pendingEntries, server.EndPoint, pageNumber, cancellationToken).NoSync();
+                            await CloneKeyPage(db, pageKeys, keyValues, skippedKeys, pendingEntries, server.EndPoint, pageNumber, cancellationToken).NoSync();
                             pageKeys.Clear();
 
                             currentCursor = scanningCursor.Cursor;
@@ -113,7 +116,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
                         }
                         else if (scanningCursor is null && scannedKeys % _keyScanPageSize == 0)
                         {
-                            await CloneKeyPage(db, pageKeys, keyValues, seenKeys, pendingEntries, server.EndPoint, pageNumber, cancellationToken).NoSync();
+                            await CloneKeyPage(db, pageKeys, keyValues, skippedKeys, pendingEntries, server.EndPoint, pageNumber, cancellationToken).NoSync();
                             pageKeys.Clear();
 
                             pageNumber++;
@@ -137,8 +140,11 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
                     }
                 }
 
-                await CloneKeyPage(db, pageKeys, keyValues, seenKeys, pendingEntries, server.EndPoint, pageNumber, cancellationToken).NoSync();
+                await CloneKeyPage(db, pageKeys, keyValues, skippedKeys, pendingEntries, server.EndPoint, pageNumber, cancellationToken).NoSync();
             }
+
+            foreach (string skippedKey in skippedKeys)
+                keyValues.Remove(skippedKey);
 
             if (keyValues.Count == 0)
                 _logger.LogWarning(">> REDIS: Disk clone found no keys to write to {filePath}", filePath);
@@ -168,7 +174,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
     }
 
     private async ValueTask<int> CloneKeyPage(IDatabase db, List<RedisKey> redisKeys, Dictionary<string, RedisDiskCloneEntry> keyValues,
-        HashSet<string> seenKeys, List<RedisDiskClonePendingEntry> pendingEntries, EndPoint endpoint, int pageNumber, CancellationToken cancellationToken)
+        List<string> skippedKeys, List<RedisDiskClonePendingEntry> pendingEntries, EndPoint endpoint, int pageNumber, CancellationToken cancellationToken)
     {
         if (redisKeys.Count == 0)
             return 0;
@@ -182,7 +188,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
 
             string redisKeyStr = redisKey.ToString();
 
-            if (!seenKeys.Add(redisKeyStr))
+            if (!keyValues.TryAdd(redisKeyStr, null!))
                 continue;
 
             pendingEntries.Add(new RedisDiskClonePendingEntry(redisKeyStr, db.KeyTimeToLiveAsync(redisKey), db.KeyDumpAsync(redisKey)));
@@ -208,7 +214,10 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
                 if (ttl is { } timeToLive)
                 {
                     if (timeToLive <= TimeSpan.Zero)
+                    {
+                        skippedKeys.Add(pendingEntry.RedisKey);
                         continue;
+                    }
 
                     ttlMilliseconds = (long)Math.Ceiling(timeToLive.TotalMilliseconds);
                 }
@@ -216,7 +225,10 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
                 byte[]? value = pendingEntry.ValueTask.Result;
 
                 if (value is null || value.Length == 0)
+                {
+                    skippedKeys.Add(pendingEntry.RedisKey);
                     continue;
+                }
 
                 keyValues[pendingEntry.RedisKey] = new RedisDiskCloneEntry
                 {
@@ -239,7 +251,7 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
 
         _logger.LogInformation(
             ">> REDIS: Completed disk clone key page {pageNumber} from endpoint {endpoint}. Keys queued: {queuedCount}. Keys cloned: {clonedCount}. Total cloned: {totalCloned}",
-            pageNumber, endpoint, pendingEntries.Count, clonedCount, keyValues.Count);
+            pageNumber, endpoint, pendingEntries.Count, clonedCount, keyValues.Count - skippedKeys.Count);
 
         return clonedCount;
     }
