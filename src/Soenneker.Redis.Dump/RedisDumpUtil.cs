@@ -509,22 +509,9 @@ public sealed class RedisDumpUtil : IRedisDumpUtil
         return servers;
     }
 
-    private static async ValueTask WriteClone(RedisDiskClone<byte[]> clone, string path, CancellationToken cancellationToken)
-    {
-        string fullPath = Path.GetFullPath(path);
-        string temporaryPath = Path.Combine(Path.GetDirectoryName(fullPath)!, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
-        try
+    private ValueTask WriteClone(RedisDiskClone<byte[]> clone, string path, CancellationToken cancellationToken) =>
+        _fileUtil.WriteAtomically(path, async (stream, token) =>
         {
-            await using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 8192, useAsync: true))
-            {
-                await JsonUtil.SerializeToStream(stream, clone, LibraryJsonContext.Get<RedisDiskClone<byte[]>>(), cancellationToken).NoSync();
-                await stream.FlushAsync(cancellationToken).NoSync();
-            }
-            System.IO.File.Move(temporaryPath, fullPath, overwrite: true);
-        }
-        finally
-        {
-            System.IO.File.Delete(temporaryPath);
-        }
-    }
+            await JsonUtil.SerializeToStream(stream, clone, LibraryJsonContext.Get<RedisDiskClone<byte[]>>(), token).NoSync();
+        }, cancellationToken: cancellationToken);
 }
